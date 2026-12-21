@@ -1,0 +1,5 @@
+bin/
+obj/
+/Storage/
+.env
+.DS_Store
