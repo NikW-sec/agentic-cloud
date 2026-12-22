@@ -47,9 +47,7 @@ app.MapGet("/api/files", () =>
 {
     try
     {
-        var files = new DirectoryInfo(storagePath).EnumerateFiles()
-            .Where(file => !file.Name.StartsWith('.') &&
-                (file.Attributes & (FileAttributes.Hidden | FileAttributes.ReparsePoint)) == 0)
+        var files = VisibleFiles(storagePath)
             .OrderBy(file => file.Name, StringComparer.Ordinal)
             .Select(FileMetadata)
             .ToList();
@@ -62,6 +60,28 @@ app.MapGet("/api/files", () =>
             statusCode: StatusCodes.Status503ServiceUnavailable);
     }
 }).WithName("ListFiles");
+
+app.MapGet("/api/files/{id}", (string id) =>
+{
+    try
+    {
+        // Match a listed ID without treating client input as a filesystem path.
+        var file = VisibleFiles(storagePath).FirstOrDefault(f => FileId(f.Name) == id);
+
+        // ASP.NET Core streams the bytes and disposes the stream after the response.
+        return Results.File(file.OpenRead(), "application/octet-stream", file.Name,
+            enableRangeProcessing: true);
+    }
+    catch (Exception ex) when (ex is NullReferenceException or FileNotFoundException)
+    {
+        return Results.Problem("File not found.", statusCode: 404);
+    }
+
+    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+    {
+        return Results.Problem("Unable to read stored file.", statusCode: 503);
+    }
+}).WithName("DownloadFile");
 
 var reserveBytes = app.Configuration.GetValue<long>("Storage:ReserveBytes", 0);
 if (reserveBytes < 0)
@@ -182,9 +202,16 @@ app.MapPost("/api/files", async (HttpRequest request, CancellationToken cancella
 
 app.Run();
 
+static IEnumerable<FileInfo> VisibleFiles(string directory) =>
+    new DirectoryInfo(directory).EnumerateFiles()
+        .Where(file => !file.Name.StartsWith('.') &&
+            (file.Attributes & (FileAttributes.Hidden | FileAttributes.ReparsePoint)) == 0);
+
+static string FileId(string name) => WebEncoders.Base64UrlEncode(Encoding.UTF8.GetBytes(name));
+
 static object FileMetadata(FileInfo file) => new
 {
-    id = WebEncoders.Base64UrlEncode(Encoding.UTF8.GetBytes(file.Name)),
+    id = FileId(file.Name),
     name = file.Name,
     size = file.Length,
     lastModifiedUtc = file.LastWriteTimeUtc
