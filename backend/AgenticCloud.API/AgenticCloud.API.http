@@ -9,3 +9,10 @@ GET {{AgenticCloud.API_HostAddress}}/api/health
 Accept: application/json
 
 ###
+
+# Replace this example ID (notes.txt) with an id from GET /api/files.
+@fileId = bm90ZXMudHh0
+GET {{AgenticCloud.API_HostAddress}}/api/files/{{fileId}}
+Accept: application/octet-stream
+
+###
