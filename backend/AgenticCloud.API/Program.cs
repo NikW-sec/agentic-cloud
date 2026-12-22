@@ -112,6 +112,29 @@ app.MapPost("/api/files", async (HttpRequest request, CancellationToken cancella
     string? temporaryPath = null;
     try
     {
+        // Check headers before reading the body or creating a temporary file.
+        // Content-Length includes multipart framing. Allow room for that overhead
+        // and use the streaming checks for borderline or unknown sizes.
+        const long multipartAllowance = 64 * 1024;
+        var drive = new DriveInfo(storagePath);
+        var usableBytes = Math.Max(0L, drive.AvailableFreeSpace - reserveBytes);
+        if (request.ContentLength is long length && length - multipartAllowance > usableBytes)
+            return Results.Problem("Insufficient storage for upload.", statusCode: 507);
+
+        // Clients that know the exact file size can also send it for chunked requests.
+        long? declaredSize = null;
+        if (request.Headers.TryGetValue("X-File-Size", out var sizeHeader))
+        {
+            if (!long.TryParse(sizeHeader.ToString(), System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out var bytes))
+                return Results.Problem("X-File-Size must be a non-negative byte count.", statusCode: 400);
+
+            if (bytes > usableBytes)
+                return Results.Problem("Insufficient storage for upload.", statusCode: 507);
+
+            declaredSize = bytes;
+        }
+
         // Avoid ReadFormAsync buffering the entire file on the system drive.
         var reader = new MultipartReader(boundary, request.Body);
         var section = await reader.ReadNextSectionAsync(cancellation);
@@ -128,7 +151,6 @@ app.MapPost("/api/files", async (HttpRequest request, CancellationToken cancella
         if (File.Exists(destination) || Directory.Exists(destination))
             return Results.Problem("That name is already in use.", statusCode: 409);
 
-        var drive = new DriveInfo(storagePath);
         var staging = Path.Combine(storagePath, $".upload-{Guid.NewGuid():N}");
         await using (var output = new FileStream(staging, FileMode.CreateNew,
             FileAccess.Write, FileShare.None, 1, useAsync: true))
@@ -138,6 +160,9 @@ app.MapPost("/api/files", async (HttpRequest request, CancellationToken cancella
             int count;
             while ((count = await section!.Body.ReadAsync(buffer, cancellation)) > 0)
             {
+                if (declaredSize.HasValue && count > declaredSize.Value - output.Position)
+                    return Results.Problem("File size differs from X-File-Size.", statusCode: 400);
+
                 await diskWriter.WaitAsync(cancellation);
                 try
                 {
@@ -151,6 +176,9 @@ app.MapPost("/api/files", async (HttpRequest request, CancellationToken cancella
                     diskWriter.Release();
                 }
             }
+
+            if (declaredSize.HasValue && output.Position != declaredSize.Value)
+                return Results.Problem("File size differs from X-File-Size.", statusCode: 400);
         }
 
         if (await reader.ReadNextSectionAsync(cancellation) != null)
