@@ -51,14 +51,7 @@ app.MapGet("/api/files", () =>
             .Where(file => !file.Name.StartsWith('.') &&
                 (file.Attributes & (FileAttributes.Hidden | FileAttributes.ReparsePoint)) == 0)
             .OrderBy(file => file.Name, StringComparer.Ordinal)
-            .Select(file => new
-            {
-                // Use a URL-safe filename ID until we store upload metadata.
-                id = WebEncoders.Base64UrlEncode(Encoding.UTF8.GetBytes(file.Name)),
-                name = file.Name,
-                size = file.Length,
-                lastModifiedUtc = file.LastWriteTimeUtc
-            })
+            .Select(FileMetadata)
             .ToList();
 
         return Results.Ok(files);
@@ -70,7 +63,146 @@ app.MapGet("/api/files", () =>
     }
 }).WithName("ListFiles");
 
+var reserveBytes = app.Configuration.GetValue<long>("Storage:ReserveBytes", 0);
+if (reserveBytes < 0)
+    throw new InvalidOperationException("Storage:ReserveBytes cannot be negative.");
+
+// Keep concurrent requests from spending the same free space.
+var diskWriter = new SemaphoreSlim(1, 1);
+
+app.MapPost("/api/files", async (HttpRequest request, CancellationToken cancellation) =>
+{
+    if (request.ContentType?.Split(';')[0].Trim().Equals("multipart/form-data",
+        StringComparison.OrdinalIgnoreCase) != true)
+        return Results.Problem("Use multipart/form-data.", statusCode: 415);
+
+    // Reject cross-site browser form submissions to this local API.
+    if (request.Headers["Sec-Fetch-Site"] == "cross-site")
+        return Results.Problem("Cross-site uploads are disabled.", statusCode: 403);
+
+    var limit = request.HttpContext.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>();
+    if (limit is { IsReadOnly: false })
+        limit.MaxRequestBodySize = null; // Only this route streams against disk capacity.
+
+    var boundary = Microsoft.Net.Http.Headers.HeaderUtilities.RemoveQuotes(
+        request.GetTypedHeaders().ContentType?.Boundary ?? default).Value;
+    if (string.IsNullOrWhiteSpace(boundary) || boundary.Length > 128)
+        return Results.Problem("Invalid multipart boundary.", statusCode: 400);
+
+    string? temporaryPath = null;
+    try
+    {
+        // Avoid ReadFormAsync buffering the entire file on the system drive.
+        var reader = new MultipartReader(boundary, request.Body);
+        var section = await reader.ReadNextSectionAsync(cancellation);
+        var file = section?.AsFileSection();
+        if (file == null || file.Name != "file")
+            return Results.Problem("Send one file in the 'file' field.", statusCode: 400);
+
+        var name = file.FileName;
+        if (!IsValidFileName(name))
+            return Results.Problem("Use a valid filename without a directory path.", statusCode: 400);
+
+        // Keep partial files out of GET /api/files until the copy completes.
+        var destination = Path.Combine(storagePath, name);
+        if (File.Exists(destination) || Directory.Exists(destination))
+            return Results.Problem("That name is already in use.", statusCode: 409);
+
+        var drive = new DriveInfo(storagePath);
+        var staging = Path.Combine(storagePath, $".upload-{Guid.NewGuid():N}");
+        await using (var output = new FileStream(staging, FileMode.CreateNew,
+            FileAccess.Write, FileShare.None, 1, useAsync: true))
+        {
+            temporaryPath = staging;
+            var buffer = new byte[128 * 1024];
+            int count;
+            while ((count = await section!.Body.ReadAsync(buffer, cancellation)) > 0)
+            {
+                await diskWriter.WaitAsync(cancellation);
+                try
+                {
+                    if (drive.AvailableFreeSpace - reserveBytes < count)
+                        return Results.Problem("Insufficient storage for upload.", statusCode: 507);
+
+                    await output.WriteAsync(buffer.AsMemory(0, count), cancellation);
+                }
+                finally
+                {
+                    diskWriter.Release();
+                }
+            }
+        }
+
+        if (await reader.ReadNextSectionAsync(cancellation) != null)
+            return Results.Problem("Send exactly one file and no extra fields.", statusCode: 400);
+
+        cancellation.ThrowIfCancellationRequested();
+        try
+        {
+            File.Move(staging, destination, overwrite: false);
+            temporaryPath = null;
+        }
+        catch (IOException) when (File.Exists(destination) || Directory.Exists(destination))
+        {
+            return Results.Problem("That name is already in use.", statusCode: 409);
+        }
+
+        return Results.Json(FileMetadata(new FileInfo(destination)), statusCode: 201);
+    }
+    catch (BadHttpRequestException ex)
+    {
+        return Results.Problem("Invalid upload request.", statusCode: ex.StatusCode);
+    }
+    catch (InvalidDataException)
+    {
+        return Results.Problem("Invalid multipart form.", statusCode: 400);
+    }
+    catch (IOException ex) when (OperatingSystem.IsWindows()
+        ? (ex.HResult & 0xffff) is 39 or 112 : ex.HResult == 28)
+    {
+        // Other processes can consume space between the check and the write.
+        return Results.Problem("Insufficient storage for upload.", statusCode: 507);
+    }
+    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+    {
+        return Results.Problem("Unable to save the file.", statusCode: 503);
+    }
+    finally
+    {
+        if (temporaryPath != null)
+        {
+            try { File.Delete(temporaryPath); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                app.Logger.LogWarning(ex, "Could not remove incomplete upload.");
+            }
+        }
+    }
+}).WithName("UploadFile");
+
 app.Run();
+
+static object FileMetadata(FileInfo file) => new
+{
+    id = WebEncoders.Base64UrlEncode(Encoding.UTF8.GetBytes(file.Name)),
+    name = file.Name,
+    size = file.Length,
+    lastModifiedUtc = file.LastWriteTimeUtc
+};
+
+static bool IsValidFileName(string name)
+{
+    // Keep names portable between macOS and Windows.
+    if (string.IsNullOrWhiteSpace(name) || name != name.Trim() ||
+        name.StartsWith('.') || name.EndsWith('.') || Encoding.UTF8.GetByteCount(name) > 255 ||
+        name.Any(c => char.IsControl(c) || "<>:\"/\\|?*".Contains(c)))
+        return false;
+
+    return !System.Text.RegularExpressions.Regex.IsMatch(name.Split('.')[0].TrimEnd(),
+        @"^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])$",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase |
+        System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+}
 
 static bool IsStorageAvailable(string directory)
 {
