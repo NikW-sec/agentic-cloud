@@ -87,6 +87,55 @@ var reserveBytes = app.Configuration.GetValue<long>("Storage:ReserveBytes", 0);
 if (reserveBytes < 0)
     throw new InvalidOperationException("Storage:ReserveBytes cannot be negative.");
 
+long UsableBytes(long availableBytes) => Math.Max(0L, availableBytes - reserveBytes);
+
+app.MapGet("/api/storage", (HttpResponse response) =>
+{
+    // Report the whole volume containing Storage, not just the uploaded files.
+    response.Headers.CacheControl = "no-store";
+    try
+    {
+        if (!Directory.Exists(storagePath))
+            return Results.Problem("Storage directory unavailable.", statusCode: 503);
+
+        var drive = new DriveInfo(storagePath);
+        var totalBytes = drive.TotalSize;
+        if (totalBytes <= 0)
+            return Results.Problem("Storage capacity unavailable.", statusCode: 503);
+
+        // Disk quotas can make less space available to the API than is free overall.
+        var usedBytes = totalBytes - drive.TotalFreeSpace;
+        var availableBytes = drive.AvailableFreeSpace;
+
+        return Results.Ok(new
+        {
+            totalBytes,
+            usedBytes,
+            availableBytes,
+            reservedBytes = reserveBytes,
+            usableBytes = UsableBytes(availableBytes),
+            usagePercentage = Math.Round(100.0 * usedBytes / totalBytes, 2)
+        });
+    }
+    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+    {
+        return Results.Problem("Storage capacity unavailable.", statusCode: 503);
+    }
+}).WithName("GetStorage");
+
+app.MapGet("/api/storage/drives", async (HttpResponse response, CancellationToken cancellation) =>
+{
+    response.Headers.CacheControl = "no-store";
+    try
+    {
+        return Results.Ok(await StorageDrives.ListAsync(storagePath, cancellation));
+    }
+    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+    {
+        return Results.Problem("Unable to list storage drives.", statusCode: 503);
+    }
+}).WithName("ListStorageDrives");
+
 // Keep concurrent requests from spending the same free space.
 var diskWriter = new SemaphoreSlim(1, 1);
 
@@ -117,7 +166,7 @@ app.MapPost("/api/files", async (HttpRequest request, CancellationToken cancella
         // and use the streaming checks for borderline or unknown sizes.
         const long multipartAllowance = 64 * 1024;
         var drive = new DriveInfo(storagePath);
-        var usableBytes = Math.Max(0L, drive.AvailableFreeSpace - reserveBytes);
+        var usableBytes = UsableBytes(drive.AvailableFreeSpace);
         if (request.ContentLength is long length && length - multipartAllowance > usableBytes)
             return Results.Problem("Insufficient storage for upload.", statusCode: 507);
 
@@ -166,7 +215,7 @@ app.MapPost("/api/files", async (HttpRequest request, CancellationToken cancella
                 await diskWriter.WaitAsync(cancellation);
                 try
                 {
-                    if (drive.AvailableFreeSpace - reserveBytes < count)
+                    if (UsableBytes(drive.AvailableFreeSpace) < count)
                         return Results.Problem("Insufficient storage for upload.", statusCode: 507);
 
                     await output.WriteAsync(buffer.AsMemory(0, count), cancellation);
