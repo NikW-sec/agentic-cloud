@@ -16,3 +16,13 @@ GET {{AgenticCloud.API_HostAddress}}/api/files/{{fileId}}
 Accept: application/octet-stream
 
 ###
+
+GET {{AgenticCloud.API_HostAddress}}/api/storage
+Accept: application/json
+
+###
+
+GET {{AgenticCloud.API_HostAddress}}/api/storage/drives
+Accept: application/json
+
+###
